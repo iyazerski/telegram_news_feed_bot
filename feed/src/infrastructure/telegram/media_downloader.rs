@@ -44,10 +44,9 @@ impl TelegramMediaDownloader {
         let http = reqwest::Client::builder().connect_timeout(timeout).read_timeout(timeout).build()?;
         Ok(Self { http, max_bytes })
     }
-}
 
-impl MediaSource for TelegramMediaDownloader {
-    async fn download_media(&self, media_urls: &[String]) -> Result<Vec<TelegramUpload>, MediaError> {
+    /// Download up to an album's worth of media, and prepare it as Bot API uploads.
+    pub async fn download_all(&self, media_urls: &[String]) -> Result<Vec<TelegramUpload>, MediaError> {
         let mut media = Vec::new();
         let mut downloaded_bytes = 0;
         for (index, media_url) in media_urls.iter().take(MEDIA_GROUP_LIMIT).enumerate() {
@@ -62,9 +61,7 @@ impl MediaSource for TelegramMediaDownloader {
         }
         Ok(media)
     }
-}
 
-impl TelegramMediaDownloader {
     /// Download one media file of at most `max_bytes`, and return it with its media type.
     async fn download_file(&self, media_url: &str, max_bytes: u64) -> Result<(Vec<u8>, MediaType), MediaError> {
         let mut response = self.http.get(media_url).send().await?.error_for_status()?;
@@ -89,6 +86,12 @@ impl TelegramMediaDownloader {
             }
         }
         Ok((content, media_type))
+    }
+}
+
+impl MediaSource for TelegramMediaDownloader {
+    async fn download_media(&self, media_urls: &[String]) -> anyhow::Result<Vec<TelegramUpload>> {
+        Ok(self.download_all(media_urls).await?)
     }
 }
 
@@ -122,7 +125,7 @@ mod tests {
             let (url, server) = serve(vec![jpeg(), jpeg()]).await;
             let urls = [format!("{url}/one.jpg"), format!("{url}/two.jpg")];
 
-            let media = downloader(max_bytes).download_media(&urls).await;
+            let media = downloader(max_bytes).download_all(&urls).await;
 
             if fits {
                 let media = media.unwrap();

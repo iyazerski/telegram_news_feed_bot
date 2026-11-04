@@ -1,18 +1,17 @@
-use std::time::Duration;
-
-use anyhow::{Context, Result};
+use anyhow::Result;
 use common::database::connect_lazy;
-use common::settings::{DESTINATION_CHAT_ID_KEY, POLL_INTERVAL_SECONDS_KEY, load_settings};
+use common::settings::{self, AppSettings};
 use sqlx::Row;
 use sqlx::postgres::PgPool;
 
 use crate::domain::posts::SourceChannel;
-use crate::use_cases::forward_posts::{FeedSettings, FeedStore};
+use crate::use_cases::forward_posts::FeedStore;
 
 // One loop does one thing at a time; the second connection only covers a reconnect.
 const MAX_CONNECTIONS: u32 = 2;
 
 /// Channel subscriptions, their cursors, and feed settings in the shared Postgres database.
+#[derive(Debug)]
 pub struct PostgresFeedStore {
     pool: PgPool,
 }
@@ -25,16 +24,8 @@ impl PostgresFeedStore {
 }
 
 impl FeedStore for PostgresFeedStore {
-    async fn load_settings(&self, default_poll_interval_seconds: u64) -> Result<FeedSettings> {
-        let mut values = load_settings(&self.pool, &[DESTINATION_CHAT_ID_KEY, POLL_INTERVAL_SECONDS_KEY]).await?;
-        let poll_interval_seconds = match values.get(POLL_INTERVAL_SECONDS_KEY) {
-            Some(seconds) => seconds.parse().context("invalid stored poll interval")?,
-            None => default_poll_interval_seconds,
-        };
-        Ok(FeedSettings {
-            destination: values.remove(DESTINATION_CHAT_ID_KEY),
-            poll_interval: Duration::from_secs(poll_interval_seconds),
-        })
+    async fn load_settings(&self) -> Result<AppSettings> {
+        settings::load(&self.pool).await
     }
 
     async fn list_active_channels(&self, after: &str, limit: usize) -> Result<Vec<SourceChannel>> {

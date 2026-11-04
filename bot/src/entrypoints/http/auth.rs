@@ -80,21 +80,9 @@ fn hmac(key: &[u8]) -> HmacSha256 {
 }
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use super::*;
-
-    pub const BOT_TOKEN: &str = "123:test-token";
-
-    /// Return init data that Telegram would send for `user_id`, signed at `auth_date` with `bot_token`.
-    pub fn signed_init_data(bot_token: &str, user_id: i64, auth_date: i64) -> String {
-        let user = format!(r#"{{"id": {user_id}, "first_name": "Test"}}"#);
-        let fields = [("auth_date", auth_date.to_string()), ("query_id", "AAE".to_owned()), ("user", user)];
-        let data_check_string: Vec<String> = fields.iter().map(|(key, value)| format!("{key}={value}")).collect();
-        let mut mac = hmac(&init_data_secret_key(bot_token));
-        mac.update(data_check_string.join("\n").as_bytes());
-        let hash = hex::encode(mac.finalize().into_bytes());
-        url::form_urlencoded::Serializer::new(String::new()).extend_pairs(fields).append_pair("hash", &hash).finish()
-    }
+    use crate::testing::{BOT_TOKEN, signed_init_data};
 
     fn now() -> DateTime<Utc> {
         DateTime::from_timestamp(1_800_000_000, 0).unwrap()

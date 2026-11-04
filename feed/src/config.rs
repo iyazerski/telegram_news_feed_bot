@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 /// Feed settings, read from `TELEGRAM_NEWS_*` variables.
 #[derive(Debug, Deserialize)]
-pub struct Configs {
+pub struct Config {
     #[serde(default = "default_database_url")]
     pub database_url: String,
     pub bot_token: String,
@@ -26,7 +26,7 @@ pub struct Configs {
     pub default_poll_interval_seconds: u64,
 }
 
-impl Configs {
+impl Config {
     /// Load settings from the environment, after a local `.env` file when there is one.
     pub fn load() -> Result<Self> {
         common::config::load()

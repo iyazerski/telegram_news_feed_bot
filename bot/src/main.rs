@@ -11,11 +11,11 @@ mod use_cases;
 
 use anyhow::Result;
 
-use crate::config::Configs;
+use crate::config::Config;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let configs = Configs::load()?;
-    common::runtime::configure_logging(&configs.log_level);
-    entrypoints::runtime::run_forever(configs).await
+    let config = Config::load()?;
+    common::runtime::configure_logging(&config.log_level);
+    entrypoints::runtime::run_forever(config).await
 }

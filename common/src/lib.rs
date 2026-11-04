@@ -6,5 +6,5 @@ pub mod database;
 pub mod runtime;
 pub mod settings;
 pub mod telegram;
-#[cfg(any(test, feature = "testing"))]
+#[cfg(any(test, feature = "test-util"))]
 pub mod testing;

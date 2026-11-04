@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 # A canned local HTTP server for other crates' tests.
-testing = ["tokio/io-util", "tokio/net"]
+test-util = ["tokio/io-util", "tokio/net"]
 
 [dependencies]
 anyhow.workspace = true

@@ -1,44 +1,47 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use common::telegram::bot_api::{LinkPreview, TelegramBotApi, TelegramError, TelegramUpload};
+use common::settings::AppSettings;
+use common::telegram::bot_api::{TelegramError, TelegramUpload};
 use futures::future::join_all;
 use tracing::{error, info, warn};
 
+use crate::domain::messages::{MediaMessages, build_media_messages, build_text_messages};
 use crate::domain::posts::{DiscoveredPost, SourceChannel};
-use crate::infrastructure::telegram::media_downloader::MediaError;
-use crate::infrastructure::telegram::message_formatter::{build_media_messages, build_text_messages};
-use crate::infrastructure::telegram::web_preview_client::PreviewUnavailableError;
-use crate::infrastructure::telegram::web_preview_parser::parse_channel_preview;
 
 // Channels per database page. Each page's previews are fetched together, which also caps concurrent requests.
 const CHANNEL_PAGE_SIZE: usize = 10;
 
-/// The stored destination chat and poll interval.
-pub struct FeedSettings {
-    pub destination: Option<String>,
-    pub poll_interval: Duration,
-}
-
 /// Where subscriptions, cursors, and feed settings are kept.
 pub trait FeedStore {
-    /// Read the destination chat and the poll interval, which falls back to the default before the first save.
-    async fn load_settings(&self, default_poll_interval_seconds: u64) -> Result<FeedSettings>;
+    async fn load_settings(&self) -> Result<AppSettings>;
     /// Return up to `limit` active channels after the `after` username, in username order.
     async fn list_active_channels(&self, after: &str, limit: usize) -> Result<Vec<SourceChannel>>;
     /// Move an active channel's cursor forward to `message_id`, and return false when the channel is not active.
     async fn commit_post(&self, source_channel: &str, message_id: i32) -> Result<bool>;
 }
 
-/// Where channel web preview pages come from.
+/// Why a channel's new posts could not be read this cycle.
+#[derive(Debug, thiserror::Error)]
+pub enum PreviewError {
+    /// Neither Telegram host answered with the page, which is usually transient.
+    #[error("Telegram web preview is unavailable: {0}")]
+    Unavailable(String),
+    /// The page is not in the shape the parser expects, as after a Telegram markup change.
+    #[error("Telegram web preview is unreadable: {0:#}")]
+    Unreadable(anyhow::Error),
+}
+
+/// Where new channel posts come from.
 pub trait PreviewSource {
-    async fn fetch_channel_preview(&self, username: &str) -> Result<String, PreviewUnavailableError>;
+    /// Return the posts of `channel` newer than its cursor, oldest first.
+    async fn fetch_new_posts(&self, channel: &SourceChannel) -> Result<Vec<DiscoveredPost>, PreviewError>;
 }
 
 /// Where post media comes from.
 pub trait MediaSource {
     /// Download up to an album's worth of media and prepare it as Bot API uploads.
-    async fn download_media(&self, media_urls: &[String]) -> Result<Vec<TelegramUpload>, MediaError>;
+    async fn download_media(&self, media_urls: &[String]) -> Result<Vec<TelegramUpload>>;
 }
 
 /// Where reposts go.
@@ -54,54 +57,32 @@ pub trait FeedMessenger {
     ) -> Result<(), TelegramError>;
 }
 
-impl FeedMessenger for TelegramBotApi {
-    async fn send_html_message(&self, chat_id: &str, text: &str) -> Result<(), TelegramError> {
-        TelegramBotApi::send_html_message(self, chat_id, text, LinkPreview::Show).await
-    }
-
-    async fn send_photo(&self, chat_id: &str, photo: TelegramUpload, caption: &str) -> Result<(), TelegramError> {
-        TelegramBotApi::send_photo(self, chat_id, photo, caption).await
-    }
-
-    async fn send_video(&self, chat_id: &str, video: TelegramUpload, caption: &str) -> Result<(), TelegramError> {
-        TelegramBotApi::send_video(self, chat_id, video, caption).await
-    }
-
-    async fn send_media_group(
-        &self,
-        chat_id: &str,
-        media: Vec<TelegramUpload>,
-        caption: &str,
-    ) -> Result<(), TelegramError> {
-        TelegramBotApi::send_media_group(self, chat_id, media, caption).await
-    }
-}
-
 /// Finds new posts on subscribed channels' web previews and reposts them to the bot chat in order.
+#[derive(Debug)]
 pub struct PostForwarder<S, P, D, M> {
     store: S,
     previews: P,
     media: D,
     messenger: M,
-    default_poll_interval_seconds: u64,
+    default_poll_interval: Duration,
 }
 
 impl<S: FeedStore, P: PreviewSource, D: MediaSource, M: FeedMessenger> PostForwarder<S, P, D, M> {
     /// Create the forwarding use case over its storage, preview, media, and messaging boundaries.
-    pub fn new(store: S, previews: P, media: D, messenger: M, default_poll_interval_seconds: u64) -> Self {
-        Self { store, previews, media, messenger, default_poll_interval_seconds }
+    pub fn new(store: S, previews: P, media: D, messenger: M, default_poll_interval: Duration) -> Self {
+        Self { store, previews, media, messenger, default_poll_interval }
     }
 
     /// Forward the new posts of every active channel once, and return how long to wait before the next cycle.
     pub async fn run_cycle(&self) -> Result<Duration> {
-        let settings = self.store.load_settings(self.default_poll_interval_seconds).await?;
-        match &settings.destination {
+        let settings = self.store.load_settings().await?;
+        match &settings.destination_chat_id {
             Some(destination) => self.forward_new_posts(destination).await?,
             // Posts stay undelivered on their channels' pages until there is a chat to send them to: before the first
             // /start, and while the chat has blocked the bot.
             None => info!("No bot chat to forward posts to; waiting for /start"),
         }
-        Ok(settings.poll_interval)
+        Ok(settings.poll_interval_seconds.map_or(self.default_poll_interval, Duration::from_secs))
     }
 
     async fn forward_new_posts(&self, destination: &str) -> Result<()> {
@@ -122,19 +103,18 @@ impl<S: FeedStore, P: PreviewSource, D: MediaSource, M: FeedMessenger> PostForwa
 
     /// Return a channel's new posts, or none when its preview cannot be read this cycle.
     async fn discover_posts(&self, channel: &SourceChannel) -> Vec<DiscoveredPost> {
-        let html = match self.previews.fetch_channel_preview(&channel.username).await {
-            Ok(html) => html,
-            Err(preview_error) => {
-                warn!("{preview_error}; retrying next cycle");
-                return Vec::new();
-            }
-        };
-        parse_channel_preview(&channel.username, &html, channel.last_committed_message_id).unwrap_or_else(
-            |parse_error| {
-                error!("Could not read the preview of @{}; retrying next cycle: {parse_error:#}", channel.username);
+        let username = &channel.username;
+        match self.previews.fetch_new_posts(channel).await {
+            Ok(posts) => posts,
+            Err(preview_error @ PreviewError::Unavailable(_)) => {
+                warn!("Skipping @{username} until the next cycle: {preview_error}");
                 Vec::new()
-            },
-        )
+            }
+            Err(preview_error @ PreviewError::Unreadable(_)) => {
+                error!("Skipping @{username} until the next cycle: {preview_error}");
+                Vec::new()
+            }
+        }
     }
 
     /// Deliver a channel's posts oldest first, committing each, until one has to wait for the next cycle.
@@ -170,7 +150,7 @@ impl<S: FeedStore, P: PreviewSource, D: MediaSource, M: FeedMessenger> PostForwa
             Ok(media) => media,
             Err(media_error) => {
                 warn!(
-                    "Forwarding @{}/{} with its source link instead of media: {media_error}",
+                    "Forwarding @{}/{} with its source link instead of media: {media_error:#}",
                     post.source_channel, post.message_id
                 );
                 let post = DiscoveredPost { media_unavailable: true, ..post.clone() };
@@ -181,7 +161,7 @@ impl<S: FeedStore, P: PreviewSource, D: MediaSource, M: FeedMessenger> PostForwa
             return self.send_text_messages(destination, post).await;
         }
 
-        let (caption, follow_ups) = build_media_messages(post);
+        let MediaMessages { caption, follow_ups } = build_media_messages(post);
         match <[TelegramUpload; 1]>::try_from(media) {
             Ok([upload]) if upload.is_video() => self.messenger.send_video(destination, upload, &caption).await?,
             Ok([upload]) => self.messenger.send_photo(destination, upload, &caption).await?,
@@ -210,10 +190,11 @@ mod tests {
     use super::*;
 
     const INTERVAL: Duration = Duration::from_secs(600);
+    const DEFAULT_INTERVAL: Duration = Duration::from_secs(300);
 
     /// An in-memory store of (username, cursor) channels that records the size of each page it returns.
     struct FakeStore {
-        destination: Option<String>,
+        settings: AppSettings,
         channels: Mutex<Vec<(String, i32)>>,
         page_sizes: Mutex<Vec<usize>>,
     }
@@ -221,7 +202,10 @@ mod tests {
     impl FakeStore {
         fn with_channels(usernames: &[&str]) -> Self {
             Self {
-                destination: Some("@dest".to_owned()),
+                settings: AppSettings {
+                    destination_chat_id: Some("@dest".to_owned()),
+                    poll_interval_seconds: Some(INTERVAL.as_secs()),
+                },
                 channels: Mutex::new(usernames.iter().map(|username| ((*username).to_owned(), 0)).collect()),
                 page_sizes: Mutex::default(),
             }
@@ -233,8 +217,8 @@ mod tests {
     }
 
     impl FeedStore for FakeStore {
-        async fn load_settings(&self, _default_poll_interval_seconds: u64) -> Result<FeedSettings> {
-            Ok(FeedSettings { destination: self.destination.clone(), poll_interval: INTERVAL })
+        async fn load_settings(&self) -> Result<AppSettings> {
+            Ok(self.settings.clone())
         }
 
         async fn list_active_channels(&self, after: &str, limit: usize) -> Result<Vec<SourceChannel>> {
@@ -265,33 +249,44 @@ mod tests {
         }
     }
 
-    /// Preview pages by username; a missing page is unavailable. Records requested usernames.
+    /// A channel's preview: its posts, or a page that cannot be read.
+    enum FakePreview {
+        Posts(Vec<DiscoveredPost>),
+        Unreadable,
+    }
+
+    /// Previews by username; a missing one is unavailable. Records requested usernames.
     #[derive(Default)]
     struct FakePreviews {
-        pages: HashMap<String, String>,
+        previews: HashMap<String, FakePreview>,
         requested: Mutex<Vec<String>>,
     }
 
     impl PreviewSource for FakePreviews {
-        async fn fetch_channel_preview(&self, username: &str) -> Result<String, PreviewUnavailableError> {
-            self.requested.lock().unwrap().push(username.to_owned());
-            self.pages
-                .get(username)
-                .cloned()
-                .ok_or_else(|| PreviewUnavailableError { username: username.to_owned(), reason: "offline".to_owned() })
+        async fn fetch_new_posts(&self, channel: &SourceChannel) -> Result<Vec<DiscoveredPost>, PreviewError> {
+            self.requested.lock().unwrap().push(channel.username.clone());
+            match self.previews.get(&channel.username) {
+                Some(FakePreview::Posts(posts)) => Ok(posts
+                    .iter()
+                    .filter(|post| post.message_id > channel.last_committed_message_id)
+                    .cloned()
+                    .collect()),
+                Some(FakePreview::Unreadable) => Err(PreviewError::Unreadable(anyhow::anyhow!("no owner name"))),
+                None => Err(PreviewError::Unavailable("offline".to_owned())),
+            }
         }
     }
 
-    /// Media that downloads as one upload per URL, a video for \`.mp4\`, or fails when \`fail\` is set.
+    /// Media that downloads as one upload per URL, a video for `.mp4`, or fails when `fail` is set.
     #[derive(Default)]
     struct FakeMedia {
         fail: bool,
     }
 
     impl MediaSource for FakeMedia {
-        async fn download_media(&self, media_urls: &[String]) -> Result<Vec<TelegramUpload>, MediaError> {
+        async fn download_media(&self, media_urls: &[String]) -> Result<Vec<TelegramUpload>> {
             if self.fail {
-                return Err(MediaError::Unsupported("media unavailable".to_owned()));
+                anyhow::bail!("media unavailable");
             }
             Ok(media_urls.iter().enumerate().map(|(index, url)| upload(index, url.ends_with(".mp4"))).collect())
         }
@@ -305,7 +300,7 @@ mod tests {
         Album(Vec<TelegramUpload>, String),
     }
 
-    /// A messenger that records what it sends to @dest, or fails every send with \`error\`.
+    /// A messenger that records what it sends to @dest, or fails every send with `error`.
     #[derive(Default)]
     struct FakeMessenger {
         error: Option<fn() -> TelegramError>,
@@ -349,7 +344,7 @@ mod tests {
     type Service = PostForwarder<FakeStore, FakePreviews, FakeMedia, FakeMessenger>;
 
     fn service(store: FakeStore, previews: FakePreviews, media: FakeMedia, messenger: FakeMessenger) -> Service {
-        PostForwarder::new(store, previews, media, messenger, 300)
+        PostForwarder::new(store, previews, media, messenger, DEFAULT_INTERVAL)
     }
 
     fn upload(index: usize, is_video: bool) -> TelegramUpload {
@@ -365,35 +360,30 @@ mod tests {
 
     fn post(message_id: i32, text_html: &str, media_urls: &[&str]) -> DiscoveredPost {
         DiscoveredPost {
-            source_channel: "example".to_owned(),
-            channel_display_name: "Example News".to_owned(),
-            message_id,
             text_html: text_html.to_owned(),
             media_urls: media_urls.iter().map(|url| (*url).to_owned()).collect(),
-            post_url: format!("https://t.me/example/{message_id}"),
+            ..channel_post("example", message_id)
+        }
+    }
+
+    fn channel_post(username: &str, message_id: i32) -> DiscoveredPost {
+        DiscoveredPost {
+            source_channel: username.to_owned(),
+            channel_display_name: "Example News".to_owned(),
+            message_id,
+            text_html: format!("Post {message_id}"),
+            media_urls: Vec::new(),
+            post_url: format!("https://t.me/{username}/{message_id}"),
             media_unavailable: false,
         }
     }
 
-    /// Build a preview page with one text post per message ID.
-    fn preview_page(username: &str, message_ids: &[i32]) -> String {
-        message_ids
-            .iter()
-            .map(|id| {
-                format!(
-                    r#"<div data-post="{username}/{id}"><a class="tgme_widget_message_owner_name">{username}</a>
-                    <div class="js-message_text">Post {id}</div></div>"#
-                )
-            })
-            .collect()
-    }
-
     fn rejection() -> TelegramError {
-        TelegramError::Api { method: "sendMessage".to_owned(), description: "Bad Request".to_owned(), error_code: 400 }
+        TelegramError::Api { method: "sendMessage", description: "Bad Request".to_owned(), error_code: 400 }
     }
 
     fn rate_limit() -> TelegramError {
-        TelegramError::Api { method: "sendMessage".to_owned(), description: "Too Many".to_owned(), error_code: 429 }
+        TelegramError::Api { method: "sendMessage", description: "Too Many".to_owned(), error_code: 429 }
     }
 
     async fn forward(service: &Service, posts: Vec<DiscoveredPost>) -> Vec<Sent> {
@@ -472,14 +462,16 @@ mod tests {
     async fn a_cycle_pages_through_channels_and_isolates_unreadable_previews() {
         // 23 channels take three pages. One preview is offline and one cannot be parsed; the others still forward.
         let usernames: Vec<String> = (0..23).map(|index| format!("channel{index:02}")).collect();
-        let mut pages: HashMap<String, String> =
-            usernames.iter().map(|username| (username.clone(), preview_page(username, &[5]))).collect();
-        pages.remove("channel03");
-        pages.insert("channel04".to_owned(), r#"<div data-post="channel04/9"></div>"#.to_owned());
+        let mut previews: HashMap<String, FakePreview> = usernames
+            .iter()
+            .map(|username| (username.clone(), FakePreview::Posts(vec![channel_post(username, 5)])))
+            .collect();
+        previews.remove("channel03");
+        previews.insert("channel04".to_owned(), FakePreview::Unreadable);
         let names: Vec<&str> = usernames.iter().map(String::as_str).collect();
         let forwarding = service(
             FakeStore::with_channels(&names),
-            FakePreviews { pages, ..FakePreviews::default() },
+            FakePreviews { previews, ..FakePreviews::default() },
             FakeMedia::default(),
             FakeMessenger::default(),
         );
@@ -496,11 +488,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cycle_without_a_bot_chat_fetches_nothing() {
-        let store = FakeStore { destination: None, ..FakeStore::with_channels(&["example"]) };
+    async fn a_cycle_without_settings_fetches_nothing_and_waits_the_default_interval() {
+        let store = FakeStore { settings: AppSettings::default(), ..FakeStore::with_channels(&["example"]) };
         let forwarding = service(store, FakePreviews::default(), FakeMedia::default(), FakeMessenger::default());
 
-        assert_eq!(forwarding.run_cycle().await.unwrap(), INTERVAL);
+        assert_eq!(forwarding.run_cycle().await.unwrap(), DEFAULT_INTERVAL);
         assert!(forwarding.previews.requested.lock().unwrap().is_empty());
     }
 }

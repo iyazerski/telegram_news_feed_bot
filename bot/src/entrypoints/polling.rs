@@ -68,12 +68,11 @@ impl<S: FeedStore, M: BotMessenger, U: UpdateSource> UpdatePoller<S, M, U> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use super::*;
     use crate::entrypoints::commands::HELP_TEXT;
-    use crate::entrypoints::commands::tests::{ADMIN_ID, handler, text_update};
-    use crate::testing::FakeStore;
+    use crate::testing::{ADMIN_ID, FakeStore, handler, text_update};
 
     /// A source that returns its batches in order and records the requested offsets.
     struct FakeSource {
@@ -90,7 +89,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_update_is_skipped_and_a_failed_poll_is_retried_from_the_same_offset() {
-        let unavailable = TelegramError::Http { method: "getUpdates".to_owned(), message: "timed out".to_owned() };
+        let unavailable = TelegramError::Http { method: "getUpdates", message: "timed out".to_owned() };
         let source = FakeSource {
             batches: Mutex::new(vec![
                 Ok(vec![text_update(10, ADMIN_ID, 1, "/start"), text_update(11, ADMIN_ID, 2, "/start")]),
@@ -98,7 +97,7 @@ mod tests {
             ]),
             offsets: Mutex::default(),
         };
-        let store = Arc::new(FakeStore::default());
+        let store = FakeStore::default();
         // The first /start fails as during a database outage.
         store.fail_next_destination_write();
         let (commands, sent) = handler(&store);

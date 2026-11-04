@@ -11,7 +11,7 @@ static MIGRATOR: Migrator = sqlx::migrate!("../migrations");
 
 /// Migration settings, read from `TELEGRAM_NEWS_*` variables.
 #[derive(Debug, Deserialize)]
-struct Configs {
+struct Config {
     #[serde(default = "default_database_url")]
     database_url: String,
     #[serde(default = "default_log_level")]
@@ -20,9 +20,9 @@ struct Configs {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let configs: Configs = common::config::load()?;
-    common::runtime::configure_logging(&configs.log_level);
-    let pool = common::database::connect_lazy(&configs.database_url, 1)?;
+    let config: Config = common::config::load()?;
+    common::runtime::configure_logging(&config.log_level);
+    let pool = common::database::connect_lazy(&config.database_url, 1)?;
     // Each migration runs in its own transaction, so a failed one leaves the database as it was before it.
     MIGRATOR.run(&pool).await?;
     info!("The database schema is up to date");

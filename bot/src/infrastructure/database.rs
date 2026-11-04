@@ -1,6 +1,6 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use common::database::connect_lazy;
-use common::settings::{DESTINATION_CHAT_ID_KEY, POLL_INTERVAL_SECONDS_KEY, load_settings, store_setting};
+use common::settings;
 use sqlx::postgres::PgPool;
 
 use crate::use_cases::manage_feed::FeedStore;
@@ -8,7 +8,8 @@ use crate::use_cases::manage_feed::FeedStore;
 // Mini App requests can overlap with an update, so a few connections keep them from queueing.
 const MAX_CONNECTIONS: u32 = 4;
 
-/// Feed settings and channel subscriptions in the shared Postgres database.
+/// Feed settings and channel subscriptions in the shared Postgres database. Clones share one pool.
+#[derive(Debug, Clone)]
 pub struct PostgresBotStore {
     pool: PgPool,
 }
@@ -22,28 +23,19 @@ impl PostgresBotStore {
 
 impl FeedStore for PostgresBotStore {
     async fn store_destination_chat_id(&self, chat_id: &str) -> Result<()> {
-        store_setting(&self.pool, DESTINATION_CHAT_ID_KEY, chat_id).await
+        settings::store_destination_chat_id(&self.pool, chat_id).await
     }
 
     async fn delete_destination_chat_id(&self, chat_id: &str) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM app_setting WHERE key = $1 AND value = $2")
-            .bind(DESTINATION_CHAT_ID_KEY)
-            .bind(chat_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected() > 0)
+        settings::delete_destination_chat_id(&self.pool, chat_id).await
     }
 
     async fn load_poll_interval_seconds(&self) -> Result<Option<u64>> {
-        let values = load_settings(&self.pool, &[POLL_INTERVAL_SECONDS_KEY]).await?;
-        values
-            .get(POLL_INTERVAL_SECONDS_KEY)
-            .map(|seconds| seconds.parse().context("invalid stored poll interval"))
-            .transpose()
+        Ok(settings::load(&self.pool).await?.poll_interval_seconds)
     }
 
     async fn store_poll_interval_seconds(&self, seconds: u64) -> Result<()> {
-        store_setting(&self.pool, POLL_INTERVAL_SECONDS_KEY, &seconds.to_string()).await
+        settings::store_poll_interval_seconds(&self.pool, seconds).await
     }
 
     async fn list_active_channels(&self, after: &str, limit: usize) -> Result<Vec<String>> {

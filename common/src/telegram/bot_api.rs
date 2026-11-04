@@ -17,10 +17,10 @@ const MEDIA_UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 pub enum TelegramError {
     /// Telegram answered and refused the request.
     #[error("{method} failed: {description}")]
-    Api { method: String, description: String, error_code: u16 },
+    Api { method: &'static str, description: String, error_code: u16 },
     /// The request did not get a well-formed Telegram answer.
     #[error("{method} failed: {message}")]
-    Http { method: String, message: String },
+    Http { method: &'static str, message: String },
 }
 
 impl TelegramError {
@@ -230,7 +230,7 @@ impl TelegramBotApi {
     /// Upload one file in `field` of a captioned media method.
     async fn send_media(
         &self,
-        method: &str,
+        method: &'static str,
         field: &'static str,
         chat_id: &str,
         upload: TelegramUpload,
@@ -245,11 +245,11 @@ impl TelegramBotApi {
     }
 
     /// Call a Bot API method with a JSON payload.
-    async fn post(&self, method: &str, payload: Value) -> Result<(), TelegramError> {
+    async fn post(&self, method: &'static str, payload: Value) -> Result<(), TelegramError> {
         self.send_ignoring_result(method, self.request(method).json(&payload)).await
     }
 
-    async fn send_ignoring_result(&self, method: &str, request: RequestBuilder) -> Result<(), TelegramError> {
+    async fn send_ignoring_result(&self, method: &'static str, request: RequestBuilder) -> Result<(), TelegramError> {
         self.send::<IgnoredAny>(method, request).await.map(|_| ())
     }
 
@@ -258,8 +258,12 @@ impl TelegramBotApi {
     }
 
     /// Send a Bot API request, return its result, and turn a refused or malformed answer into an error.
-    async fn send<T: DeserializeOwned>(&self, method: &str, request: RequestBuilder) -> Result<T, TelegramError> {
-        let http_error = |message: String| TelegramError::Http { method: method.to_owned(), message };
+    async fn send<T: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        request: RequestBuilder,
+    ) -> Result<T, TelegramError> {
+        let http_error = |message: String| TelegramError::Http { method, message };
         let response = request
             .send()
             .await
@@ -271,19 +275,18 @@ impl TelegramBotApi {
             return envelope.result.ok_or_else(|| http_error("missing result".to_owned()));
         }
         match (envelope.description, envelope.error_code) {
-            (Some(description), Some(error_code)) => {
-                Err(TelegramError::Api { method: method.to_owned(), description, error_code })
-            }
+            (Some(description), Some(error_code)) => Err(TelegramError::Api { method, description, error_code }),
             _ => Err(http_error("invalid error response".to_owned())),
         }
     }
 }
 
 /// Turn an upload into a multipart file part.
-fn upload_part(method: &str, upload: TelegramUpload) -> Result<Part, TelegramError> {
-    Part::bytes(upload.content).file_name(upload.filename).mime_str(&upload.content_type).map_err(|error| {
-        TelegramError::Http { method: method.to_owned(), message: format!("invalid media type: {error}") }
-    })
+fn upload_part(method: &'static str, upload: TelegramUpload) -> Result<Part, TelegramError> {
+    Part::bytes(upload.content)
+        .file_name(upload.filename)
+        .mime_str(&upload.content_type)
+        .map_err(|error| TelegramError::Http { method, message: format!("invalid media type: {error}") })
 }
 
 #[cfg(test)]

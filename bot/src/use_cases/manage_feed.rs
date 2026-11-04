@@ -1,13 +1,24 @@
 use std::future::Future;
-use std::sync::Arc;
 
 use anyhow::Result;
 
-use crate::domain::channels::normalize_channel_username;
-use crate::use_cases::ManageError;
+use crate::domain::channels::{ChannelNameError, normalize_channel_username};
 
 /// Channels per Mini App page.
 pub const CHANNEL_PAGE_SIZE: usize = 100;
+
+/// A feed management request that failed.
+#[derive(Debug, thiserror::Error)]
+pub enum FeedError {
+    /// The username or URL names no public channel.
+    #[error(transparent)]
+    InvalidChannel(#[from] ChannelNameError),
+    /// The channel to remove was never added.
+    #[error("Channel @{0} is not configured")]
+    UnknownChannel(String),
+    #[error(transparent)]
+    Failed(#[from] anyhow::Error),
+}
 
 /// Where the bot chat, the poll interval, and channel subscriptions are kept.
 pub trait FeedStore: Send + Sync {
@@ -31,15 +42,16 @@ pub struct ChannelPage {
     pub next_cursor: Option<String>,
 }
 
-/// Manages where the feed goes, how often it polls, and which channels it follows.
+/// Manages where the feed goes, how often it polls, and which channels it follows. Clones share the store.
+#[derive(Debug, Clone)]
 pub struct Feed<S> {
-    store: Arc<S>,
+    store: S,
     default_poll_interval_seconds: u64,
 }
 
 impl<S: FeedStore> Feed<S> {
-    /// Create the use case over the shared store.
-    pub fn new(store: Arc<S>, default_poll_interval_seconds: u64) -> Self {
+    /// Create the use case over the store.
+    pub fn new(store: S, default_poll_interval_seconds: u64) -> Self {
         Self { store, default_poll_interval_seconds }
     }
 
@@ -59,6 +71,7 @@ impl<S: FeedStore> Feed<S> {
         Ok(self.store.load_poll_interval_seconds().await?.unwrap_or(self.default_poll_interval_seconds))
     }
 
+    /// Change how often the feed polls the channels.
     pub async fn set_poll_interval_seconds(&self, seconds: u64) -> Result<()> {
         self.store.store_poll_interval_seconds(seconds).await
     }
@@ -74,24 +87,20 @@ impl<S: FeedStore> Feed<S> {
     }
 
     /// Follow the channel given as a username or URL, and return its username.
-    pub async fn add_channel(&self, username_or_url: &str) -> Result<String, ManageError> {
-        let username = normalize_channel_username(username_or_url).map_err(rejected)?;
+    pub async fn add_channel(&self, username_or_url: &str) -> Result<String, FeedError> {
+        let username = normalize_channel_username(username_or_url)?;
         self.store.activate_channel(&username).await?;
         Ok(username)
     }
 
     /// Stop following the channel given as a username or URL.
-    pub async fn remove_channel(&self, username_or_url: &str) -> Result<(), ManageError> {
-        let username = normalize_channel_username(username_or_url).map_err(rejected)?;
+    pub async fn remove_channel(&self, username_or_url: &str) -> Result<(), FeedError> {
+        let username = normalize_channel_username(username_or_url)?;
         if !self.store.deactivate_channel(&username).await? {
-            return Err(ManageError::Rejected(format!("Channel @{username} is not configured")));
+            return Err(FeedError::UnknownChannel(username));
         }
         Ok(())
     }
-}
-
-fn rejected(error: impl ToString) -> ManageError {
-    ManageError::Rejected(error.to_string())
 }
 
 #[cfg(test)]
@@ -99,13 +108,13 @@ mod tests {
     use super::*;
     use crate::testing::FakeStore;
 
-    fn service(store: &Arc<FakeStore>) -> Feed<FakeStore> {
-        Feed::new(Arc::clone(store), 300)
+    fn service(store: &FakeStore) -> Feed<FakeStore> {
+        Feed::new(store.clone(), 300)
     }
 
     #[tokio::test]
     async fn channel_pages_cover_active_channels_once_and_end_without_a_cursor() {
-        let store = Arc::new(FakeStore::default());
+        let store = FakeStore::default();
         let usernames: Vec<String> = (0..CHANNEL_PAGE_SIZE + 2).map(|index| format!("channel{index:04}")).collect();
         for username in usernames.iter().rev() {
             store.add_channel(username, true);
@@ -123,16 +132,18 @@ mod tests {
 
     #[tokio::test]
     async fn channels_are_added_by_url_and_removing_an_unknown_one_is_rejected() {
-        let store = Arc::new(FakeStore::default());
+        let store = FakeStore::default();
         let feed = service(&store);
 
         assert_eq!(feed.add_channel("https://t.me/Example").await.unwrap(), "example");
         feed.remove_channel("@example").await.unwrap();
         let unknown = feed.remove_channel("missing").await.unwrap_err();
+        let unknown_message = unknown.to_string();
         let invalid = feed.add_channel("https://example.com/news").await.unwrap_err();
 
         assert!(feed.channel_page("").await.unwrap().usernames.is_empty());
-        assert!(matches!(unknown, ManageError::Rejected(message) if message == "Channel @missing is not configured"));
-        assert!(matches!(invalid, ManageError::Rejected(_)));
+        assert!(matches!(unknown, FeedError::UnknownChannel(username) if username == "missing"));
+        assert!(matches!(invalid, FeedError::InvalidChannel(ChannelNameError::UnsupportedHost)));
+        assert_eq!(unknown_message, "Channel @missing is not configured");
     }
 }

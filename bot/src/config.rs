@@ -27,7 +27,7 @@ pub struct WebhookTarget {
 
 /// Bot settings, read from `TELEGRAM_NEWS_*` variables.
 #[derive(Debug, Deserialize)]
-pub struct Configs {
+pub struct Config {
     #[serde(default = "default_database_url")]
     pub database_url: String,
     pub bot_token: String,
@@ -68,7 +68,7 @@ pub struct Configs {
     pub telegram_get_updates_retry_seconds: u64,
 }
 
-impl Configs {
+impl Config {
     /// Load settings from the environment, after a local `.env` file when there is one.
     pub fn load() -> Result<Self> {
         common::config::load()
@@ -139,7 +139,7 @@ mod tests {
 
     use super::*;
 
-    fn configs(overrides: Value) -> Configs {
+    fn config(overrides: Value) -> Config {
         let mut values = json!({"bot_token": "123:token", "admin_user_id": 1});
         values.as_object_mut().unwrap().extend(overrides.as_object().unwrap().clone());
         serde_json::from_value(values).unwrap()
@@ -147,15 +147,15 @@ mod tests {
 
     #[test]
     fn webhook_target_needs_a_secret_and_prefers_the_explicit_url() {
-        let from_host = configs(json!({"public_host": "bot.example/", "bot_webhook_secret_token": "secret"}));
-        let explicit = configs(json!({
+        let from_host = config(json!({"public_host": "bot.example/", "bot_webhook_secret_token": "secret"}));
+        let explicit = config(json!({
             "public_host": "bot.example",
             "bot_webhook_url": "https://hook.example/in",
             "bot_webhook_secret_token": "secret",
         }));
         // An empty value counts as unset, so it cannot pass for a secret.
-        let empty_secret = configs(json!({"public_host": "bot.example", "bot_webhook_secret_token": ""}));
-        let no_url = configs(json!({"bot_webhook_secret_token": "secret"}));
+        let empty_secret = config(json!({"public_host": "bot.example", "bot_webhook_secret_token": ""}));
+        let no_url = config(json!({"bot_webhook_secret_token": "secret"}));
 
         assert_eq!(from_host.webhook_target().unwrap().url, "https://bot.example/telegram/webhook");
         assert_eq!(
@@ -168,13 +168,13 @@ mod tests {
 
     #[test]
     fn mini_app_url_prefers_the_explicit_url_over_the_public_host() {
-        let explicit = configs(json!({"public_host": "bot.example", "mini_app_url": "https://tunnel.example/app/"}));
+        let explicit = config(json!({"public_host": "bot.example", "mini_app_url": "https://tunnel.example/app/"}));
 
         assert_eq!(explicit.mini_app_url().as_deref(), Some("https://tunnel.example/app/"));
         assert_eq!(
-            configs(json!({"public_host": "bot.example/"})).mini_app_url().as_deref(),
+            config(json!({"public_host": "bot.example/"})).mini_app_url().as_deref(),
             Some("https://bot.example/app/")
         );
-        assert_eq!(configs(json!({"mini_app_url": ""})).mini_app_url(), None);
+        assert_eq!(config(json!({"mini_app_url": ""})).mini_app_url(), None);
     }
 }

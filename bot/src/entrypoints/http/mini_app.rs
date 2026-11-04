@@ -13,8 +13,7 @@ use serde_json::json;
 use tracing::error;
 
 use crate::entrypoints::http::auth::{InitDataError, init_data_secret_key, validate_init_data};
-use crate::use_cases::ManageError;
-use crate::use_cases::manage_feed::{ChannelPage, Feed, FeedStore};
+use crate::use_cases::manage_feed::{ChannelPage, Feed, FeedError, FeedStore};
 
 const INIT_DATA_HEADER: &str = "x-telegram-init-data";
 const MAX_CURSOR_CHARS: usize = 120;
@@ -78,11 +77,13 @@ impl IntoResponse for ApiError {
     }
 }
 
-impl From<ManageError> for ApiError {
-    fn from(manage_error: ManageError) -> Self {
-        match manage_error {
-            ManageError::Rejected(detail) => Self::new(StatusCode::BAD_REQUEST, detail),
-            ManageError::Failed(failure) => failure.into(),
+impl From<FeedError> for ApiError {
+    fn from(feed_error: FeedError) -> Self {
+        match feed_error {
+            FeedError::InvalidChannel(_) | FeedError::UnknownChannel(_) => {
+                Self::new(StatusCode::BAD_REQUEST, feed_error.to_string())
+            }
+            FeedError::Failed(failure) => failure.into(),
         }
     }
 }
@@ -183,7 +184,7 @@ struct AddChannelRequest {
 }
 
 /// The poll intervals the Mini App offers.
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 enum PollInterval {
     #[serde(rename = "1m")]
     OneMinute,
@@ -196,7 +197,7 @@ enum PollInterval {
 }
 
 impl PollInterval {
-    fn seconds(&self) -> u64 {
+    fn seconds(self) -> u64 {
         match self {
             Self::OneMinute => 60,
             Self::FiveMinutes => 300,
@@ -269,11 +270,8 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::entrypoints::http::auth::tests::{BOT_TOKEN, signed_init_data};
-    use crate::testing::FakeStore;
+    use crate::testing::{ADMIN_ID, BOT_TOKEN, FakeStore, signed_init_data};
     use crate::use_cases::manage_feed::CHANNEL_PAGE_SIZE;
-
-    const ADMIN_ID: i64 = 123;
 
     /// The Mini App API over `store`, as the admin's Mini App calls it.
     struct Client {
@@ -282,8 +280,8 @@ mod tests {
     }
 
     impl Client {
-        fn new(store: &Arc<FakeStore>) -> Self {
-            let app = MiniApp::new(Feed::new(Arc::clone(store), 300), MiniAppAuth::new(BOT_TOKEN, ADMIN_ID, 3_600));
+        fn new(store: &FakeStore) -> Self {
+            let app = MiniApp::new(Feed::new(store.clone(), 300), MiniAppAuth::new(BOT_TOKEN, ADMIN_ID, 3_600));
             Self { router: app.into_router(), init_data: signed_init_data(BOT_TOKEN, ADMIN_ID, Utc::now().timestamp()) }
         }
 
@@ -308,7 +306,7 @@ mod tests {
 
     #[tokio::test]
     async fn channel_pages_list_active_channels_after_the_cursor() {
-        let store = Arc::new(FakeStore::default());
+        let store = FakeStore::default();
         let names: Vec<String> = (0..CHANNEL_PAGE_SIZE + 2).map(|index| format!("channel{index:04}")).collect();
         for name in &names {
             store.add_channel(name, true);
@@ -331,7 +329,7 @@ mod tests {
 
     #[tokio::test]
     async fn mutations_return_only_what_changed() {
-        let store = Arc::new(FakeStore::default());
+        let store = FakeStore::default();
         let client = Client::new(&store);
         let channel = json!({"username": "example", "url": "https://t.me/example"});
 
@@ -357,7 +355,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_admin_with_signed_init_data_may_call_the_api() {
-        let store = Arc::new(FakeStore::default());
+        let store = FakeStore::default();
         let mut client = Client::new(&store);
 
         client.init_data = signed_init_data(BOT_TOKEN, 999, Utc::now().timestamp());

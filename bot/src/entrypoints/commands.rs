@@ -23,6 +23,7 @@ impl BotMessenger for TelegramBotApi {
 }
 
 /// Answers the bot's text commands, which only the admin may use, and pauses the feed when its chat drops the bot.
+#[derive(Debug)]
 pub struct CommandHandler<S, M> {
     feed: Feed<S>,
     messenger: M,
@@ -83,49 +84,11 @@ impl<S: FeedStore, M: BotMessenger> CommandHandler<S, M> {
 }
 
 #[cfg(test)]
-pub mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use common::telegram::bot_api::{Chat, ChatMember, ChatMemberStatus, User};
+mod tests {
+    use common::telegram::bot_api::{Chat, ChatMember, ChatMemberStatus};
 
     use super::*;
-    use crate::testing::FakeStore;
-
-    pub const ADMIN_ID: i64 = 123;
-
-    pub type SentReplies = Arc<Mutex<Vec<(String, String)>>>;
-
-    /// A messenger that records (chat, text) replies.
-    #[derive(Default)]
-    pub struct FakeMessenger {
-        sent: SentReplies,
-    }
-
-    impl BotMessenger for FakeMessenger {
-        async fn send_text_message(&self, chat_id: &str, text: &str) -> Result<(), TelegramError> {
-            self.sent.lock().unwrap().push((chat_id.to_owned(), text.to_owned()));
-            Ok(())
-        }
-    }
-
-    /// Return a handler over `store` and the replies it sends.
-    pub fn handler(store: &Arc<FakeStore>) -> (CommandHandler<FakeStore, FakeMessenger>, SentReplies) {
-        let messenger = FakeMessenger::default();
-        let sent = Arc::clone(&messenger.sent);
-        (CommandHandler::new(Feed::new(Arc::clone(store), 300), messenger, ADMIN_ID), sent)
-    }
-
-    pub fn text_update(update_id: i64, sender_id: i64, chat_id: i64, text: &str) -> Update {
-        Update {
-            update_id,
-            message: Some(Message {
-                chat: Chat { id: chat_id },
-                from: Some(User { id: sender_id }),
-                text: Some(text.to_owned()),
-            }),
-            my_chat_member: None,
-        }
-    }
+    use crate::testing::{ADMIN_ID, FakeStore, handler, text_update};
 
     fn membership_update(update_id: i64, chat_id: i64, status: ChatMemberStatus) -> Update {
         Update {
@@ -140,7 +103,7 @@ pub mod tests {
 
     #[tokio::test]
     async fn start_connects_the_chat_and_introduces_the_bot() {
-        let store = Arc::new(FakeStore::default());
+        let store = FakeStore::default();
         let (commands, sent) = handler(&store);
 
         commands.handle_update(&text_update(1, ADMIN_ID, 456, " /Start@NewsFeedBot now")).await.unwrap();
@@ -151,7 +114,7 @@ pub mod tests {
 
     #[tokio::test]
     async fn blocking_the_bot_pauses_its_chat_until_the_next_start() {
-        let store = Arc::new(FakeStore::default());
+        let store = FakeStore::default();
         let (commands, sent) = handler(&store);
         commands.handle_update(&text_update(1, ADMIN_ID, 456, "/start")).await.unwrap();
 
@@ -170,7 +133,7 @@ pub mod tests {
 
     #[tokio::test]
     async fn other_text_is_ignored_and_other_users_are_turned_away() {
-        let store = Arc::new(FakeStore::default());
+        let store = FakeStore::default();
         let (commands, sent) = handler(&store);
 
         commands.handle_update(&text_update(1, ADMIN_ID, 456, "/unknown")).await.unwrap();
